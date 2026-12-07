@@ -1,0 +1,15 @@
+<Project>
+  <!--
+    Out-of-source build, CMake style: no bin/ or obj/ next to the sources.
+    The executable lands directly in <repo>/build/ so it is easy to find;
+    intermediate files stay under <repo>/build/obj/.
+  -->
+  <PropertyGroup>
+    <RepoRoot>$(MSBuildThisFileDirectory)</RepoRoot>
+    <BaseOutputPath>$(RepoRoot)build\</BaseOutputPath>
+    <OutputPath>$(RepoRoot)build\</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+    <BaseIntermediateOutputPath>$(RepoRoot)build\obj\$(MSBuildProjectName)\</BaseIntermediateOutputPath>
+  </PropertyGroup>
+</Project>

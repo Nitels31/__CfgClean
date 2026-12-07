@@ -1,0 +1,17 @@
+# build output (out-of-source, see Directory.Build.props)
+build/
+bin/
+obj/
+*.user
+
+# tool output
+cleaned/
+samples_out/
+*_out/
+cfgclean_report.txt
+_cfgclean_report.txt
+
+# IDE
+.vs/
+.idea/
+*.suo
