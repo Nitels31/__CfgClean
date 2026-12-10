@@ -9,8 +9,10 @@
 // intervening assignments. This pass tracks a simple integer interval per local/parameter and
 // folds branches whose condition is decided by that interval.
 //
-// Note: integer arithmetic is assumed not to overflow here. A variable driven near int.MaxValue
-// may wrap and take a different branch than the folded one; see README "Limitations".
+// Note: a range is only shifted by a non-negative constant when the whole
+// known range provably cannot wrap past int.MaxValue (see ShiftRange);
+// otherwise the bounds are forgotten. This is conservative: a guard that
+// only bounds from below does not by itself justify folding after `v += c`.
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -116,7 +118,7 @@ internal sealed partial class CfgRewriter
                     break;
                 case ExpressionStatementSyntax expr:
                     UpdateExpressionRange(expr, state);
-                    if (!TryMergeAddChain(output, expr, ref changed))
+                    if (!TryMergeAddChain(output, expr, state, ref changed))
                         output.Add(expr);
                     break;
                 case ReturnStatementSyntax ret:
@@ -181,6 +183,10 @@ internal sealed partial class CfgRewriter
             ? EvalRangeCondition(iff.Condition, state)
             : new CondResult();
 
+        // A syntactically constant condition belongs to the const-condition pass;
+        // when that is off, leave the branch alone (range-implied folds still apply).
+        if (!_constCondition && ConstEval.TryBool(iff.Condition, out _)) cond = new CondResult();
+
         if (cond.Value.HasValue)
         {
             bool taken = cond.Value.Value;
@@ -234,13 +240,17 @@ internal sealed partial class CfgRewriter
     // Merge consecutive `x = x + c; x = x + d;` into one statement. Only non-negative deltas
     // are merged: with those, unchecked modular arithmetic is associative and checked overflow
     // still throws in both forms (a positive partial sum cannot exceed the final one).
-    private bool TryMergeAddChain(List<StatementSyntax> output, ExpressionStatementSyntax current, ref bool changed)
+    // Only tracked int locals/parameters are merged: for float/double the merge changes
+    // rounding, and for a property it would change the number of getter/setter calls.
+    private bool TryMergeAddChain(List<StatementSyntax> output, ExpressionStatementSyntax current,
+                                  RangeState state, ref bool changed)
     {
         if (output.Count == 0) return false;
         if (!(output[output.Count - 1] is ExpressionStatementSyntax previous)) return false;
         if (!TryGetAdd(previous, out string? prevName, out long prevDelta, out bool prevCompound)) return false;
         if (!TryGetAdd(current, out string? name, out long delta, out _)) return false;
         if (name == null || name != prevName) return false;
+        if (!state.Ranges.ContainsKey(name)) return false;
         if (prevDelta < 0 || delta < 0) return false;
         if (prevDelta > int.MaxValue - delta) return false;
         if (HasComment(previous) || HasComment(current)) return false;
@@ -359,7 +369,7 @@ internal sealed partial class CfgRewriter
         return false;
     }
 
-    private CondResult EvalRangeCondition(ExpressionSyntax expression, RangeState state)
+    private static CondResult EvalRangeCondition(ExpressionSyntax expression, RangeState state)
     {
         var e = ConstEval.Unparen(expression);
 
@@ -458,7 +468,7 @@ internal sealed partial class CfgRewriter
         return new CondResult();
     }
 
-    private CondResult EvalRangeComparison(BinaryExpressionSyntax bin, RangeState state)
+    private static CondResult EvalRangeComparison(BinaryExpressionSyntax bin, RangeState state)
     {
         SyntaxKind kind = bin.Kind();
         if (!IsRelational(kind)) return new CondResult();
@@ -571,7 +581,7 @@ internal sealed partial class CfgRewriter
     }
 
     // ------------------------------------------------------------------ range updates
-    private void UpdateDeclarationRange(LocalDeclarationStatementSyntax decl, RangeState state)
+    private static void UpdateDeclarationRange(LocalDeclarationStatementSyntax decl, RangeState state)
     {
         foreach (var v in decl.Declaration.Variables)
         {
@@ -597,7 +607,7 @@ internal sealed partial class CfgRewriter
         }
     }
 
-    private void UpdateExpressionRange(ExpressionStatementSyntax stmt, RangeState state)
+    private static void UpdateExpressionRange(ExpressionStatementSyntax stmt, RangeState state)
     {
         var writes = WrittenNames(stmt.Expression);
         if (writes.Count == 0) return;
@@ -643,7 +653,7 @@ internal sealed partial class CfgRewriter
         return false;
     }
 
-    private void ApplyRangeAssignment(AssignmentExpressionSyntax assign, string name, RangeState state)
+    private static void ApplyRangeAssignment(AssignmentExpressionSyntax assign, string name, RangeState state)
     {
         if (assign.IsKind(SyntaxKind.SimpleAssignmentExpression))
         {
@@ -708,11 +718,23 @@ internal sealed partial class CfgRewriter
         }
 
         var r = state.Ranges[name];
+
+        // Soundness: adding delta wraps every value above int.MaxValue - delta
+        // to a negative result, which would fall *below* the shifted lower
+        // bound. The shifted bounds are therefore only valid when the whole
+        // known range provably cannot wrap; otherwise forget both bounds.
+        // (With the initial Any range - Max == int.MaxValue - a positive shift
+        // always forgets, so a fold after `v += c` needs an upper guard too.)
+        if (!r.Max.HasValue || r.Max.Value > int.MaxValue - delta)
+        {
+            state.Ranges[name] = new Rng { Min = null, Max = null };
+            return;
+        }
+
         long? min = r.Min.HasValue ? r.Min.Value + delta : null;
-        long? max = r.Max.HasValue ? r.Max.Value + delta : null;
+        long? max = r.Max.Value + delta;
 
         if (min.HasValue && (min.Value < int.MinValue || min.Value > int.MaxValue)) min = null;
-        if (max.HasValue && (max.Value < int.MinValue || max.Value > int.MaxValue)) max = null;
         if (min.HasValue && max.HasValue && min.Value > max.Value) { min = null; max = null; }
 
         state.Ranges[name] = new Rng { Min = min, Max = max };
@@ -764,7 +786,7 @@ internal sealed partial class CfgRewriter
     }
 
     // ------------------------------------------------------------------ write tracking
-    private bool HasWrites(SyntaxNode node) => WrittenNames(node).Count > 0;
+    private static bool HasWrites(SyntaxNode node) => WrittenNames(node).Count > 0;
 
     private static HashSet<string> WrittenNames(SyntaxNode node)
     {
@@ -774,7 +796,9 @@ internal sealed partial class CfgRewriter
             switch (n)
             {
                 case AssignmentExpressionSyntax a:
-                    if (a.Left is IdentifierNameSyntax lid) names.Add(lid.Identifier.ValueText);
+                    // Covers plain assignments and tuple deconstruction: (x, y) = ... .
+                    // Missing the latter kept a stale range for x and folded the next guard.
+                    CollectAssignmentTargets(a.Left, names);
                     break;
                 case PrefixUnaryExpressionSyntax pre when
                     pre.IsKind(SyntaxKind.PreIncrementExpression) ||
@@ -798,7 +822,39 @@ internal sealed partial class CfgRewriter
         return names;
     }
 
-    private void ForgetWrites(SyntaxNode? node, RangeState state)
+    private static void CollectAssignmentTargets(ExpressionSyntax target, HashSet<string> names)
+    {
+        target = ConstEval.Unparen(target);
+        switch (target)
+        {
+            case IdentifierNameSyntax id:
+                names.Add(id.Identifier.ValueText);
+                break;
+            case TupleExpressionSyntax tuple:
+                foreach (var argument in tuple.Arguments)
+                    CollectAssignmentTargets(argument.Expression, names);
+                break;
+            case DeclarationExpressionSyntax declaration:
+                CollectDesignation(declaration.Designation, names);
+                break;
+        }
+    }
+
+    private static void CollectDesignation(VariableDesignationSyntax? designation, HashSet<string> names)
+    {
+        switch (designation)
+        {
+            case SingleVariableDesignationSyntax single:
+                names.Add(single.Identifier.ValueText);
+                break;
+            case ParenthesizedVariableDesignationSyntax parenthesized:
+                foreach (var variable in parenthesized.Variables)
+                    CollectDesignation(variable, names);
+                break;
+        }
+    }
+
+    private static void ForgetWrites(SyntaxNode? node, RangeState state)
     {
         if (node != null) InvalidateWritten(node, state);
     }

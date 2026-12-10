@@ -1,4 +1,4 @@
-﻿# CfgClean test inputs
+# CfgClean test inputs
 
 These files are a manual test corpus. They live outside `src/`, so they are not part of the build.
 
@@ -11,27 +11,20 @@ These files are a manual test corpus. They live outside `src/`, so they are not 
 3. The tool rewrites changed `.cs` files and copies the rest (folder mode).
 
 The picker's **Settings...** button changes the interface language (Auto / English / Ukrainian / German / Polish),
-the log detail, the console progress interval, whether the console window is shown, the transform defaults, the
-Unity mode, performance limits and include/exclude filters. The same values are available from the CLI as
-`--lang`, `--log`, `--progress`, `--no-console`, `--unity`, `--dead-code`/`--no-dead-code`, `--include` and
+the C# parser version, the log detail, the console progress interval, whether the console window is shown, the
+transform defaults, performance limits and include/exclude filters. The same values are available from the CLI as
+`--lang`, `--csharp`, `--log`, `--progress`, `--no-console`, `--dead-code`/`--no-dead-code`, `--include` and
 `--exclude`; individual transforms can be toggled with `--fast`, `--[no-]proxy`, `--no-const-locals`, `--diff`,
 `--compact`, `--json`/`--no-json` and `--verify-idempotent`/`--no-verify-idempotent`.
 
-The translations themselves are plain JSON files in `assets/` at the repository root (copied next to the exe as
+The UI language only affects the windows; console output, logs and reports are always English.
+
+The translations themselves are plain JSON files in `assets/lang/` at the repository root (copied next to the exe as
 `lang/*.json` and embedded into the assembly).
 Editing one does not require a rebuild: restart the tool, or use `--lang` to pick another file. An override can be
 placed in `%APPDATA%\CfgClean\lang\`; a broken file prints a `[LANG]` warning and the embedded copy is used.
 
 The input files in `tests\samples` are never modified.
-
-### Unity projects
-
-`--unity auto` is the default. A folder is treated as Unity when it has `ProjectSettings/`, `Library/` or
-`Packages/manifest.json`, when it is (or is under) `Assets/` of such a root, or when at least 95% of its entries
-have a sibling `.meta` file (minimum 5). The run prints `unity=on|off source=… meta=<with>/<total>` and records the
-same data in both reports. In the Unity profile dead-code removal is off by default, generated folders (`Library`,
-`Temp`, `Logs`, `UserSettings`, `MemoryCaptures`, `Recordings`, `Build`, `Builds`) are skipped, and `.meta` files
-are preserved. Add `--copy-unchanged` to mirror every asset and `.meta` file into the output.
 
 ## Running from the command line
 
@@ -43,7 +36,7 @@ dotnet run --project src/CfgClean.csproj -- validate  samples_out
 
 ## What is being checked
 
-### `KspLikeSample.cs` — positive and negative cases
+### `DecompiledSample.cs` - positive and negative cases
 
 Should be transformed:
 - `FlattenMe` — a deterministic state machine (even when other locals sit between `int state` and the loop);
@@ -115,10 +108,10 @@ The local's value is still substituted: `this.n + n` → `this.n + (5)`.
 
 ### `RangeGuards.cs` — value-range branch folding
 
-A local/parameter can be tracked through simple assignments, so guards implied by earlier guards are folded:
+A local/parameter can be tracked through simple assignments, so guards implied by earlier guards are folded — but only when a positive shift provably cannot wrap past `int.MaxValue`:
 
-- `if (v >= 8) { v = v + 9; if (v >= 10) ... }` → the inner guard disappears;
-- upper bounds work too: `if (v <= 5) { v = v + 2; if (v <= 10) ... }` → folded;
+- `if (v <= 5) { v = v + 2; if (v <= 10) ... }` → folded (the upper bound +2 cannot wrap);
+- `if (v >= 8) { v = v + 9; if (v >= 10) ... }` → **stays**: with no upper bound, `v == int.MaxValue` would wrap negative after `+= 9`, so the inner guard is not implied;
 - both branches of an `if` may merge their ranges: if every branch leaves `v > 50`, the next test folds;
 - consecutive additions are merged: `v = v + 9; v = v + 11;` → `v = v + (20);`.
 
@@ -129,6 +122,31 @@ Must stay (the tool must not guess):
 - a variable captured by a lambda or passed by `ref`/`out`;
 - a condition containing a property/method call — dropping it would drop a side effect.
 
+### `SoundnessEdge.cs` — regressions for unsound folds
+
+Every case here must keep its meaning:
+
+- `EmptyThen` may become `if (!c) { r = 7; }`, never an unconditional `r = 7;`;
+- `UnsignedBits` / `UnsignedSub` must stay: `~0u` is `4294967295u` and `0u - 1u` wraps to `4294967295u`;
+- `IntOverflow` may lose the const local, but the `if` must not be folded: `k + 1` wraps at runtime;
+- `ThrowingCondition` must stay: the condition can throw (division by zero);
+- `PropertySideEffect` must stay: a property getter has side effects;
+- `FloatChain` must stay unmerged: `(d + 1) + 2` is not always `d + 3` for `double`.
+
+### `RegressionCritical.cs` — crashes, wrong code and lost types
+
+Cases added while fixing the soundness pass:
+
+- `NeverReturns` keeps the empty `while (true)` (removing it turns non-termination into a return);
+- `TupleDeconstruction` must forget the old range after `(a, b) = …`;
+- `TupleTarget` keeps the deconstruction targets as writes;
+- `GotoLabel` must not replace the `goto` target with the constant local of the same name;
+- `VarChar` / `VarShort` must not substitute a `var` whose inferred type is `char`/`short` with an `int` literal;
+- `IdentityUInt` must keep `x & -1`, which promotes `uint` to `long`;
+- `ProxyConversion` must keep the proxy's `int` → `long` return conversion;
+- `OperatorSideEffect` must keep the empty `if`: user-defined `==` may have side effects;
+- `StateSelfRef` must not unroll a state machine whose transition condition reads the state local.
+
 ### `Ultra_test.cs` — proxy chains, const fields and the cursed sandwich
 
 A larger synthetic sample (≈83 KB, 2185 lines) with `BP1..BP20` / `IP1..IP20` / `VP1..VP10` proxy chains, `K0..K100`
@@ -138,14 +156,16 @@ Expected after a normal `transform` (proxy inlining is on by default):
 - proxy chains collapse (`BP1(true)` → `true`, `IP1(r)` → `r`, `VP1()` disappears);
 - `K0..K100` are substituted, so `K1 != K2` and similar comparisons fold;
 - the nested `if` sandwich in `Main` becomes straight-line `r = r + S1(r); …`;
-- each `S1..S20` sandwich collapses to a single outer guard and one addition, e.g.
-  `if (v >= 8) { v = v + (180); }`;
+- in each `S1..S20` the proxy-wrapped guards collapse to plain comparisons, but the
+  nested guards themselves stay: `v` is a runtime parameter bounded only from below,
+  so `v += c` could wrap past `int.MaxValue` and the inner guards are not provably
+  implied (value-range folding is deliberately conservative there);
 - dead code after `return` is removed.
 
 The outermost `if (v >= N)` of every `S` method stays: `v` is a runtime parameter, so the first branch really is
 conditional. Removing it would change behaviour.
 
-Result for the current sample: 101.6 KB → 30.3 KB (about 70% smaller), still valid C# 7.3.
+Result for the current sample: 83.2 KB → 42.3 KB (about 49% smaller), still valid under the selected parser (default 7.3).
 
 ## Verification helpers
 
@@ -161,9 +181,6 @@ dotnet run --project src/CfgClean.csproj -- transform tests/samples --out sample
 
 # the second run must report changed=0 written=0
 dotnet run --project src/CfgClean.csproj -- transform samples_out --out samples_out2
-
-# Unity profile checks (forced, without a Unity project)
-dotnet run --project src/CfgClean.csproj -- transform tests/samples --out samples_unity --unity on
 
 # only a subset of the tree
 dotnet run --project src/CfgClean.csproj -- transform tests/samples --out samples_out \

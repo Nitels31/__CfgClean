@@ -12,4 +12,17 @@
     <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
     <BaseIntermediateOutputPath>$(RepoRoot)build\obj\$(MSBuildProjectName)\</BaseIntermediateOutputPath>
   </PropertyGroup>
+  <PropertyGroup>
+    <!-- Static analysis on every project (app, Core, tests): recommended
+         rules, and any warning (compiler or CA) fails the build. The two
+         justified suppressions live next to this block / in the test
+         project (CA1863 runtime format strings, CA1707 test naming). -->
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <EnableNETAnalyzers>true</EnableNETAnalyzers>
+    <AnalysisLevel>latest-recommended</AnalysisLevel>
+    <EnforceCodeStyleInBuild>false</EnforceCodeStyleInBuild>
+    <!-- CA1863: the formatted strings come from the editable lang/*.json files
+         at runtime, so there is no constant CompositeFormat to cache. -->
+    <NoWarn>$(NoWarn);CA1863</NoWarn>
+  </PropertyGroup>
 </Project>

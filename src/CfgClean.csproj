@@ -1,7 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net9.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Version>3.0.0</Version>
+    <AssemblyVersion>3.0.0.0</AssemblyVersion>
+    <FileVersion>3.0.0.0</FileVersion>
     <UseWindowsForms>true</UseWindowsForms>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <Nullable>enable</Nullable>
@@ -13,11 +16,17 @@
     <TieredPGO>false</TieredPGO>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.11.0" />
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.12.0" />
+    <ProjectReference Include="Core\CfgClean.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- The engine lives in its own project now; keep its sources out of this one. -->
+    <Compile Remove="Core\**\*.cs" />
+    <InternalsVisibleTo Include="CfgClean.Tests" />
   </ItemGroup>
   <ItemGroup>
     <!-- UI translations live outside src/ and can be edited without a rebuild. -->
-    <None Include="..\assets\*.json" Link="lang\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
-    <EmbeddedResource Include="..\assets\*.json" LogicalName="CfgClean.lang.%(Filename)%(Extension)" />
+    <None Include="..\assets\lang\*.json" Link="lang\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <EmbeddedResource Include="..\assets\lang\*.json" LogicalName="CfgClean.lang.%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

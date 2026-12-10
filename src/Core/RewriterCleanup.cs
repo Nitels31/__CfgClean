@@ -16,7 +16,7 @@ internal sealed partial class CfgRewriter
     public override SyntaxNode? VisitMemberAccessExpression(MemberAccessExpressionSyntax node)
     {
         var visited = (MemberAccessExpressionSyntax)base.VisitMemberAccessExpression(node)!;
-        if (!_cleanup) return visited;
+        if (!_thisRemoval) return visited;
         if (!visited.IsKind(SyntaxKind.SimpleMemberAccessExpression)) return visited;
         if (!(visited.Expression is ThisExpressionSyntax)) return visited;
         if (!(visited.Name is IdentifierNameSyntax name)) return visited;
@@ -122,7 +122,7 @@ internal sealed partial class CfgRewriter
     public override SyntaxNode? VisitPrefixUnaryExpression(PrefixUnaryExpressionSyntax node)
     {
         var visited = (PrefixUnaryExpressionSyntax)base.VisitPrefixUnaryExpression(node)!;
-        if (!_constFold || visited.ContainsDirectives) return visited;
+        if (!_boolFold || visited.ContainsDirectives) return visited;
         if (!visited.IsKind(SyntaxKind.LogicalNotExpression)) return visited;
         if (!(visited.Operand is PrefixUnaryExpressionSyntax inner) ||
             !inner.IsKind(SyntaxKind.LogicalNotExpression))
@@ -300,10 +300,21 @@ internal sealed partial class CfgRewriter
         return false;
     }
 
+    // An identifier is pure only when it names a local or a parameter: a property getter
+    // can have side effects, so it must not be dropped or duplicated. Fields and enum
+    // members are conservatively treated like properties.
+    private static bool IsPureIdentifier(IdentifierNameSyntax id)
+        => TryGetLocalOrParameterType(id, out _);
+
+    // Declared type of a local/parameter, used to reject user-defined operator overloads
+    // when deciding whether an expression can be dropped or duplicated.
+    private static TypeSyntax? ResolvePureIdentifierType(IdentifierNameSyntax id)
+        => TryGetLocalOrParameterType(id, out var type) ? type : null;
+
     // ================================================================== else after exit
     private bool TryFlattenElse(IfStatementSyntax iff, List<StatementSyntax> output)
     {
-        if (!_cleanup || iff.ContainsDirectives || iff.Else == null) return false;
+        if (!_elseFlatten || iff.ContainsDirectives || iff.Else == null) return false;
         if (!IsTerminator(iff.Statement)) return false;
 
         var elseStmt = iff.Else.Statement;
@@ -365,12 +376,14 @@ internal sealed partial class CfgRewriter
     // ================================================================== while(true) single pass
     // while (true) { ...; break; }  or  while (true) { ...; return/throw; }
     // with no loop-carried jump can be replaced by its body.
-    private Decision? TrySinglePassLoop(WhileStatementSyntax loop, SyntaxList<StatementSyntax> stmts)
+    private static Decision? TrySinglePassLoop(WhileStatementSyntax loop, SyntaxList<StatementSyntax> stmts)
     {
         int last = stmts.Count - 1;
         while (last >= 0 && (stmts[last] is EmptyStatementSyntax || ConstEval.IsDeadIf(stmts[last])))
             last--;
-        if (last < 0) return Decision.Of(Verdict.SafeNoOp);
+        // DecideWhile only calls this for while(true). An empty body is therefore an infinite
+        // loop, not a no-op: removing it would turn non-termination into a return.
+        if (last < 0) return Decision.Of(Verdict.SkipInfinite);
 
         bool trailingBreak = stmts[last] is BreakStatementSyntax;
         bool terminal = stmts[last] is ReturnStatementSyntax || stmts[last] is ThrowStatementSyntax;
@@ -502,5 +515,90 @@ internal sealed partial class CfgRewriter
         if (e.IsKind(SyntaxKind.TrueLiteralExpression)) { value = true; return true; }
         if (e.IsKind(SyntaxKind.FalseLiteralExpression)) { value = false; return true; }
         return false;
+    }
+
+    // ================================================================== Unity debug-log stripping
+
+    private static readonly HashSet<string> DebugLogMethods = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "Log", "LogWarning", "LogError", "LogFormat", "LogException", "LogAssertion",
+    };
+
+    /// <summary>True for a statement like <c>Debug.Log(msg);</c> whose arguments
+    /// are all pure (literals and proven locals/parameters): dropping the call
+    /// cannot drop a side effect. Interpolated strings and calls are kept.</summary>
+    private static bool TryStripDebugLog(ExpressionStatementSyntax es)
+    {
+        if (es.ContainsDirectives) return false;
+        if (!(ConstEval.Unparen(es.Expression) is InvocationExpressionSyntax inv)) return false;
+        if (!(inv.Expression is MemberAccessExpressionSyntax ma)) return false;
+        if (!DebugLogMethods.Contains(ma.Name.Identifier.ValueText)) return false;
+        string receiver = ma.Expression.ToString();
+        bool isDebug = receiver == "Debug" ||
+            (receiver.EndsWith(".Debug", StringComparison.Ordinal) &&
+             !receiver.StartsWith("this.", StringComparison.Ordinal));
+        if (!isDebug) return false;
+        foreach (var arg in inv.ArgumentList.Arguments)
+        {
+            if (!ConstEval.IsPure(arg.Expression, IsPureIdentifier, ResolvePureIdentifierType)) return false;
+        }
+        return true;
+    }
+
+    // ================================================================== empty Unity callbacks
+
+    private static readonly HashSet<string> UnityLifecycleCallbackNames = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "Awake", "Start", "Reset", "OnEnable", "OnDisable", "OnDestroy",
+        "FixedUpdate", "Update", "LateUpdate", "OnGUI",
+        "OnApplicationFocus", "OnApplicationPause", "OnApplicationQuit",
+        "OnPreRender", "OnPostRender",
+    };
+
+    public override SyntaxNode? VisitMethodDeclaration(MethodDeclarationSyntax node)
+    {
+        var visited = (MethodDeclarationSyntax)base.VisitMethodDeclaration(node)!;
+        if (!_removeEmptyUnityCallbacks) return visited;
+        if (!IsRemovableEmptyUnityCallback(visited)) return visited;
+        Bump(Verdict.SafeEmptyUnityCallback, visited);
+        Changed = true;
+        return null;
+    }
+
+    private static bool IsRemovableEmptyUnityCallback(MethodDeclarationSyntax m)
+    {
+        if (m.ContainsDirectives || m.AttributeLists.Count != 0) return false;
+        if (!UnityLifecycleCallbackNames.Contains(m.Identifier.ValueText)) return false;
+        if (m.Body == null || m.ExpressionBody != null || m.Body.Statements.Count != 0) return false;
+        if (!(m.ReturnType is PredefinedTypeSyntax pt && pt.Keyword.IsKind(SyntaxKind.VoidKeyword))) return false;
+        if (m.Modifiers.Any(k => k.IsKind(SyntaxKind.VirtualKeyword) || k.IsKind(SyntaxKind.AbstractKeyword) ||
+                                 k.IsKind(SyntaxKind.OverrideKeyword) || k.IsKind(SyntaxKind.StaticKeyword) ||
+                                 k.IsKind(SyntaxKind.PartialKeyword))) return false;
+        if (!(m.Parent is TypeDeclarationSyntax type) || type.BaseList == null) return false;
+
+        bool unityType = false;
+        foreach (var bt in type.BaseList.Types)
+        {
+            string t = bt.Type.ToString();
+            if (t == "MonoBehaviour" || t == "ScriptableObject" ||
+                t.EndsWith(".MonoBehaviour", StringComparison.Ordinal) ||
+                t.EndsWith(".ScriptableObject", StringComparison.Ordinal))
+                unityType = true;
+        }
+        if (!unityType) return false;
+
+        // Keep the method if anything in the file references it by name
+        // (an explicit this.Update() call, nameof, etc.). The declaration
+        // identifier is a token, not an IdentifierNameSyntax, so any match
+        // here is a use.
+        var root = m.Ancestors().OfType<CompilationUnitSyntax>().FirstOrDefault();
+        if (root != null)
+        {
+            foreach (var id in root.DescendantNodes().OfType<IdentifierNameSyntax>())
+            {
+                if (id.Identifier.ValueText == m.Identifier.ValueText) return false;
+            }
+        }
+        return true;
     }
 }

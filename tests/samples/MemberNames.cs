@@ -1,6 +1,6 @@
 using System;
 
-namespace KspLike
+namespace SampleLike
 {
     internal sealed class MemberNames
     {

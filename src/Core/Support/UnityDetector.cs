@@ -110,7 +110,10 @@ internal static class UnityDetector
         try
         {
             if (Directory.Exists(Path.Combine(directory, "ProjectSettings"))) return true;
-            if (Directory.Exists(Path.Combine(directory, "Library"))) return true;
+            // A bare Library/ folder is not enough: plenty of non-Unity tools
+            // use that name, and a false positive would skip Library/ sources
+            // and switch dead-code handling. ProjectSettings/ (always present
+            // in a real Unity project) or Packages/manifest.json are the markers.
             if (File.Exists(Path.Combine(directory, "ProjectSettings", "ProjectVersion.txt"))) return true;
             if (File.Exists(Path.Combine(directory, "Packages", "manifest.json"))) return true;
         }

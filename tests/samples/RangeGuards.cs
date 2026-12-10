@@ -4,7 +4,9 @@ namespace RangeTests
 {
     internal sealed class Ranges
     {
-        // SHOULD collapse: the nested guard is implied by the outer guard plus v += 9.
+        // MUST STAY: with only a lower bound, v += 9 can wrap past int.MaxValue
+        // (v == int.MaxValue wraps negative), so the inner guard is not implied.
+        // A known upper bound that rules out the wrap would let it fold (see Upper).
         public static int Sandwich(int v)
         {
             if (v >= 8)

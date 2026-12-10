@@ -19,7 +19,7 @@ internal readonly struct ConstValue
     private ConstValue(ConstKind kind, long i, bool b, bool int32)
     { Kind = kind; Int = i; Bool = b; Int32 = int32; }
 
-    public static readonly ConstValue Unknown = default;
+    public static readonly ConstValue Unknown;
     public static ConstValue FromInt(long v, bool int32) => new ConstValue(ConstKind.Int, v, false, int32);
     public static ConstValue FromBool(bool v) => new ConstValue(ConstKind.Bool, 0, v, false);
 
@@ -80,13 +80,11 @@ internal static class ConstEval
                     if (pu.IsKind(SyntaxKind.LogicalNotExpression))
                         return a.IsBool ? ConstValue.FromBool(!a.Bool) : ConstValue.Unknown;
                     if (!a.IsInt) return ConstValue.Unknown;
-                    try
-                    {
-                        if (pu.IsKind(SyntaxKind.UnaryMinusExpression)) return ConstValue.FromInt(checked(-a.Int), a.Int32);
-                        if (pu.IsKind(SyntaxKind.UnaryPlusExpression)) return a;
-                        if (pu.IsKind(SyntaxKind.BitwiseNotExpression)) return ConstValue.FromInt(~a.Int, a.Int32);
-                    }
-                    catch (OverflowException) { return ConstValue.Unknown; }
+                    // uint/long values wrap modulo their width; only signed int is modelled.
+                    if (!a.Int32) return ConstValue.Unknown;
+                    if (pu.IsKind(SyntaxKind.UnaryMinusExpression)) return Int32Result(-a.Int);
+                    if (pu.IsKind(SyntaxKind.UnaryPlusExpression)) return a;
+                    if (pu.IsKind(SyntaxKind.BitwiseNotExpression)) return ConstValue.FromInt(~a.Int, true);
                     return ConstValue.Unknown;
                 }
 
@@ -155,44 +153,55 @@ internal static class ConstEval
         long a = lv.Int, b = rv.Int;
         bool i32 = lv.Int32 && rv.Int32;
 
-        try
+        // Comparisons use the exact long value. That matches C# for int/uint/long
+        // operands, including the mixed int/uint case, which promotes to long.
+        switch (k)
         {
-            switch (k)
-            {
-                case SyntaxKind.AddExpression: return ConstValue.FromInt(checked(a + b), i32);
-                case SyntaxKind.SubtractExpression: return ConstValue.FromInt(checked(a - b), i32);
-                case SyntaxKind.MultiplyExpression: return ConstValue.FromInt(checked(a * b), i32);
-                case SyntaxKind.DivideExpression:
-                    if (b == 0) return ConstValue.Unknown;
-                    return ConstValue.FromInt(checked(a / b), i32);
-                case SyntaxKind.ModuloExpression:
-                    if (b == 0) return ConstValue.Unknown;
-                    return ConstValue.FromInt(checked(a % b), i32);
-                case SyntaxKind.LeftShiftExpression:
-                case SyntaxKind.RightShiftExpression:
-                case SyntaxKind.UnsignedRightShiftExpression:
-                    {
-                        if (!i32 || b < 0 || b > 31) return ConstValue.Unknown;
-                        int ai = (int)a, sh = (int)b;
-                        int res = k == SyntaxKind.LeftShiftExpression
-                            ? unchecked(ai << sh)
-                            : (k == SyntaxKind.RightShiftExpression ? ai >> sh : (int)((uint)ai >> sh));
-                        return ConstValue.FromInt(res, true);
-                    }
-                case SyntaxKind.BitwiseAndExpression: return ConstValue.FromInt(a & b, i32);
-                case SyntaxKind.BitwiseOrExpression: return ConstValue.FromInt(a | b, i32);
-                case SyntaxKind.ExclusiveOrExpression: return ConstValue.FromInt(a ^ b, i32);
-                case SyntaxKind.LessThanExpression: return ConstValue.FromBool(a < b);
-                case SyntaxKind.GreaterThanExpression: return ConstValue.FromBool(a > b);
-                case SyntaxKind.LessThanOrEqualExpression: return ConstValue.FromBool(a <= b);
-                case SyntaxKind.GreaterThanOrEqualExpression: return ConstValue.FromBool(a >= b);
-                case SyntaxKind.EqualsExpression: return ConstValue.FromBool(a == b);
-                case SyntaxKind.NotEqualsExpression: return ConstValue.FromBool(a != b);
-            }
+            case SyntaxKind.LessThanExpression: return ConstValue.FromBool(a < b);
+            case SyntaxKind.GreaterThanExpression: return ConstValue.FromBool(a > b);
+            case SyntaxKind.LessThanOrEqualExpression: return ConstValue.FromBool(a <= b);
+            case SyntaxKind.GreaterThanOrEqualExpression: return ConstValue.FromBool(a >= b);
+            case SyntaxKind.EqualsExpression: return ConstValue.FromBool(a == b);
+            case SyntaxKind.NotEqualsExpression: return ConstValue.FromBool(a != b);
         }
-        catch (OverflowException) { return ConstValue.Unknown; }
+
+        // Arithmetic is modelled only for signed 32-bit operands: uint and long wrap
+        // modulo their width, which the long accumulator does not represent. A result
+        // outside int is rejected too: unchecked code would wrap and checked code would
+        // throw, and this evaluator does not know the surrounding context.
+        if (!i32) return ConstValue.Unknown;
+
+        switch (k)
+        {
+            case SyntaxKind.AddExpression: return Int32Result(a + b);
+            case SyntaxKind.SubtractExpression: return Int32Result(a - b);
+            case SyntaxKind.MultiplyExpression: return Int32Result(a * b);
+            case SyntaxKind.DivideExpression:
+                if (b == 0 || (a == int.MinValue && b == -1)) return ConstValue.Unknown;
+                return Int32Result(a / b);
+            case SyntaxKind.ModuloExpression:
+                if (b == 0 || (a == int.MinValue && b == -1)) return ConstValue.Unknown;
+                return Int32Result(a % b);
+            case SyntaxKind.LeftShiftExpression:
+            case SyntaxKind.RightShiftExpression:
+            case SyntaxKind.UnsignedRightShiftExpression:
+                {
+                    if (b < 0 || b > 31) return ConstValue.Unknown;
+                    int ai = (int)a, sh = (int)b;
+                    int res = k == SyntaxKind.LeftShiftExpression
+                        ? unchecked(ai << sh)
+                        : (k == SyntaxKind.RightShiftExpression ? ai >> sh : (int)((uint)ai >> sh));
+                    return ConstValue.FromInt(res, true);
+                }
+            case SyntaxKind.BitwiseAndExpression: return ConstValue.FromInt(a & b, true);
+            case SyntaxKind.BitwiseOrExpression: return ConstValue.FromInt(a | b, true);
+            case SyntaxKind.ExclusiveOrExpression: return ConstValue.FromInt(a ^ b, true);
+        }
         return ConstValue.Unknown;
     }
+
+    private static ConstValue Int32Result(long v)
+        => v < int.MinValue || v > int.MaxValue ? ConstValue.Unknown : ConstValue.FromInt(v, true);
 
     // Int32-only fold used for the "constant literal arithmetic" transform.
     public static bool TryFoldInt32(ExpressionSyntax? e, out int value)
@@ -282,26 +291,118 @@ internal static class ConstEval
         return SyntaxFactory.LiteralExpression(SyntaxKind.NumericLiteralExpression, SyntaxFactory.Literal(v));
     }
 
-    // "Pure" = evaluating the expression cannot have side effects. Used to drop empty ifs.
-    public static bool IsPure(ExpressionSyntax e)
+    // "Pure" = evaluating the expression cannot have side effects and cannot throw.
+    // Used to drop empty ifs and to duplicate proxy arguments.
+    //
+    // An identifier is only pure when the caller can prove it names a local/parameter
+    // (identifierIsPure): a property getter may have side effects, and a bare name gives
+    // no way to tell them apart syntactically. Casts are rejected as well - a cast can
+    // run a user-defined conversion or throw in a checked context.
+    public static bool IsPure(ExpressionSyntax e, Func<IdentifierNameSyntax, bool>? identifierIsPure = null,
+                              Func<IdentifierNameSyntax, TypeSyntax?>? identifierType = null)
     {
         e = Unparen(e);
         switch (e)
         {
             case LiteralExpressionSyntax _:
-            case IdentifierNameSyntax _:
             case ThisExpressionSyntax _:
             case BaseExpressionSyntax _:
                 return true;
+            case IdentifierNameSyntax id:
+                return identifierIsPure != null && identifierIsPure(id);
             case PrefixUnaryExpressionSyntax pu:
-                return (pu.IsKind(SyntaxKind.LogicalNotExpression) || pu.IsKind(SyntaxKind.UnaryMinusExpression) ||
-                        pu.IsKind(SyntaxKind.UnaryPlusExpression) || pu.IsKind(SyntaxKind.BitwiseNotExpression))
-                       && IsPure(pu.Operand);
+                if (!(pu.IsKind(SyntaxKind.LogicalNotExpression) || pu.IsKind(SyntaxKind.BitwiseNotExpression) ||
+                      pu.IsKind(SyntaxKind.UnaryPlusExpression) || pu.IsKind(SyntaxKind.UnaryMinusExpression)))
+                    return false;
+                // Unary minus can overflow in a checked context.
+                if (pu.IsKind(SyntaxKind.UnaryMinusExpression) && InCheckedContext(pu)) return false;
+                // A user-defined type can overload ! ~ + -, so both operands must be built-in.
+                return IsBuiltInOperand(pu.Operand, identifierIsPure, identifierType);
             case BinaryExpressionSyntax be:
-                return IsPure(be.Left) && IsPure(be.Right);
-            case CastExpressionSyntax c:
-                return IsPure(c.Expression);
+                return IsPureOperator(be) &&
+                       IsBuiltInOperand(be.Left, identifierIsPure, identifierType) &&
+                       IsBuiltInOperand(be.Right, identifierIsPure, identifierType);
         }
+        return false;
+    }
+
+    // True when the operand is a literal, a nested expression over built-in values, or an
+    // identifier whose declared type is a built-in type. This rejects user-defined operator
+    // overloads (which may have side effects) instead of treating `a + b` as pure by syntax.
+    private static bool IsBuiltInOperand(ExpressionSyntax e, Func<IdentifierNameSyntax, bool>? identifierIsPure,
+                                         Func<IdentifierNameSyntax, TypeSyntax?>? identifierType)
+    {
+        e = Unparen(e);
+        if (e is LiteralExpressionSyntax) return true;
+        if (e is IdentifierNameSyntax id)
+        {
+            if (identifierIsPure == null || !identifierIsPure(id)) return false;
+            if (identifierType == null) return false;
+            return IsBuiltInType(identifierType(id));
+        }
+        if (e is PrefixUnaryExpressionSyntax || e is BinaryExpressionSyntax)
+            return IsPure(e, identifierIsPure, identifierType);
+        return false;
+    }
+
+    public static bool IsBuiltInType(TypeSyntax? type)
+    {
+        if (!(type is PredefinedTypeSyntax pt)) return false;
+        switch (pt.Keyword.Kind())
+        {
+            case SyntaxKind.BoolKeyword:
+            case SyntaxKind.CharKeyword:
+            case SyntaxKind.SByteKeyword:
+            case SyntaxKind.ByteKeyword:
+            case SyntaxKind.ShortKeyword:
+            case SyntaxKind.UShortKeyword:
+            case SyntaxKind.IntKeyword:
+            case SyntaxKind.UIntKeyword:
+            case SyntaxKind.LongKeyword:
+            case SyntaxKind.ULongKeyword:
+            case SyntaxKind.FloatKeyword:
+            case SyntaxKind.DoubleKeyword:
+            case SyntaxKind.DecimalKeyword:
+            case SyntaxKind.StringKeyword:
+            case SyntaxKind.ObjectKeyword:
+                return true;
+        }
+        return false;
+    }
+
+    private static bool IsPureOperator(BinaryExpressionSyntax be)
+    {
+        switch (be.Kind())
+        {
+            // Division and remainder can throw (division by zero) even when unchecked.
+            case SyntaxKind.AddExpression:
+            case SyntaxKind.SubtractExpression:
+            case SyntaxKind.MultiplyExpression:
+                return !InCheckedContext(be);
+            case SyntaxKind.LeftShiftExpression:
+            case SyntaxKind.RightShiftExpression:
+            case SyntaxKind.UnsignedRightShiftExpression:
+            case SyntaxKind.BitwiseAndExpression:
+            case SyntaxKind.BitwiseOrExpression:
+            case SyntaxKind.ExclusiveOrExpression:
+            case SyntaxKind.EqualsExpression:
+            case SyntaxKind.NotEqualsExpression:
+            case SyntaxKind.LessThanExpression:
+            case SyntaxKind.LessThanOrEqualExpression:
+            case SyntaxKind.GreaterThanExpression:
+            case SyntaxKind.GreaterThanOrEqualExpression:
+            case SyntaxKind.LogicalAndExpression:
+            case SyntaxKind.LogicalOrExpression:
+            case SyntaxKind.CoalesceExpression:
+                return true;
+        }
+        return false;
+    }
+
+    private static bool InCheckedContext(SyntaxNode node)
+    {
+        for (var p = node.Parent; p != null; p = p.Parent)
+            if (p is CheckedExpressionSyntax || p is CheckedStatementSyntax) return true;
         return false;
     }
 

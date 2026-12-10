@@ -17,10 +17,25 @@ internal sealed partial class CfgRewriter : CSharpSyntaxRewriter
     private readonly bool _proxy;
     private readonly bool _constLocals;
     private readonly bool _deadCode;
+    private readonly bool _specialDeadCode;
+    private readonly bool _mergeDecls;
     private readonly bool _stateMachine;
     private readonly bool _constFold;
     private readonly bool _cleanup;
     private readonly bool _rangeFold;
+    private readonly bool _constCondition;
+    private readonly bool _constSwitch;
+    private readonly bool _identityFold;
+    private readonly bool _boolFold;
+    private readonly bool _constFields;
+    private readonly bool _emptyRemoval;
+    private readonly bool _thisRemoval;
+    private readonly bool _elseFlatten;
+    private readonly bool _trailingJumps;
+    private readonly bool _gotoCleanup;
+    private readonly bool _unwrapLoops;
+    private readonly bool _stripDebugLog;
+    private readonly bool _removeEmptyUnityCallbacks;
 
     // only used in --fast mode
     private readonly HashSet<SyntaxNode>? _interesting;
@@ -28,37 +43,60 @@ internal sealed partial class CfgRewriter : CSharpSyntaxRewriter
     private readonly HashSet<string> _gotoLabels = new HashSet<string>(StringComparer.Ordinal);
     private readonly Dictionary<string, ProxyInfo> _proxies = new Dictionary<string, ProxyInfo>(StringComparer.Ordinal);
 
-    public readonly int[] Counts = new int[Enum.GetValues(typeof(Verdict)).Length];
+    public readonly int[] Counts = new int[Enum.GetValues<Verdict>().Length];
     public bool Changed { get; private set; }
     public int TransformCount => _transforms;
     private int _transforms;
 
-    public CfgRewriter(SyntaxNode root, string eol, bool advanced, bool fast, bool proxy, bool constLocals,
-                       bool deadCode, bool stateMachine, bool constFold, bool cleanup, bool rangeFold,
-                       Action<Verdict, SyntaxNode>? onVerdict, CancellationToken ct)
+    private readonly int _maxTransformsPerFile;
+
+    public CfgRewriter(SyntaxNode root, TransformOptions options)
         : base(visitIntoStructuredTrivia: false)
     {
-        _eol = SyntaxFactory.EndOfLine(eol);
-        _onVerdict = onVerdict;
-        _ct = ct;
-        _advanced = advanced;
-        _fast = fast;
-        _proxy = proxy && advanced;
-        _constLocals = constLocals && advanced;
-        _deadCode = deadCode;
-        _stateMachine = stateMachine;
-        _constFold = constFold && advanced && !fast;
-        _cleanup = cleanup && advanced && !fast;
-        _rangeFold = rangeFold && advanced && !fast;
+        _eol = SyntaxFactory.EndOfLine(options.Eol);
+        _onVerdict = options.OnVerdict;
+        _ct = options.CancellationToken;
+        _maxTransformsPerFile = options.MaxTransformsPerFile;
+        _advanced = options.Advanced;
+        _fast = options.Fast;
+        _proxy = options.Proxy && options.Advanced;
+        _constLocals = options.ConstLocals && options.Advanced;
+        _deadCode = options.DeadCode;
+        _specialDeadCode = options.UnitySpecialDeadCode && _deadCode;
+        _mergeDecls = options.MergeDeclarations && _advanced && !_fast;
+        _stateMachine = options.StateMachine;
+        _constFold = options.ConstFolding && options.Advanced && !options.Fast;
+        _cleanup = options.Cleanup && options.Advanced && !options.Fast;
+        _rangeFold = options.RangeFolding && options.Advanced && !options.Fast;
+        _constCondition = options.ConstCondition && _constFold;
+        _constSwitch = options.ConstSwitch && _constFold;
+        _identityFold = options.IdentityFold && _constFold;
+        _boolFold = options.BoolFold && _constFold;
+        _constFields = options.ConstFields && _constFold;
+        _emptyRemoval = options.EmptyRemoval && _cleanup;
+        _thisRemoval = options.ThisRemoval && _cleanup;
+        _elseFlatten = options.ElseFlatten && _cleanup;
+        _trailingJumps = options.TrailingJumps && _cleanup;
+        _gotoCleanup = options.GotoCleanup && _cleanup;
+        _unwrapLoops = options.UnwrapLoops && _stateMachine;
+        _stripDebugLog = options.StripDebugLog && _advanced && !options.Fast;
+        _removeEmptyUnityCallbacks = options.RemoveEmptyUnityCallbacks && _advanced && !options.Fast;
 
-        foreach (var g in root.DescendantNodes().OfType<GotoStatementSyntax>())
-            if (g.CaseOrDefaultKeyword.IsKind(SyntaxKind.None) &&
+        int scanned = 0;
+        foreach (var n in root.DescendantNodes())
+        {
+            // The constructor scans run before any Visit() cancellation check, so poll here:
+            // a cancelled file must stop instead of grinding through whole-tree scans.
+            if ((++scanned & 0x3FF) == 0) _ct.ThrowIfCancellationRequested();
+            if (n is GotoStatementSyntax g &&
+                g.CaseOrDefaultKeyword.IsKind(SyntaxKind.None) &&
                 g.Expression is IdentifierNameSyntax id)
                 _gotoLabels.Add(id.Identifier.ValueText);
+        }
 
         if (_proxy) CollectProxies(root);
 
-        if (fast)
+        if (_fast)
         {
             _interesting = new HashSet<SyntaxNode>();
             foreach (var w in root.DescendantNodes().OfType<WhileStatementSyntax>())
@@ -84,8 +122,8 @@ internal sealed partial class CfgRewriter : CSharpSyntaxRewriter
     {
         Counts[(int)v]++;
         _onVerdict?.Invoke(v, n);
-        if (++_transforms > Program.MaxTransformsPerFile)
-            throw new SafetyAbortException("transform budget exceeded (" + Program.MaxTransformsPerFile + ")");
+        if (++_transforms > _maxTransformsPerFile)
+            throw new SafetyAbortException("transform budget exceeded (" + _maxTransformsPerFile + ")");
     }
 
     // ------------------------------------------------------------------ block / section
@@ -128,7 +166,7 @@ internal sealed partial class CfgRewriter : CSharpSyntaxRewriter
             }
         }
 
-        if (_cleanup && TryDropTrailingJump(result, result.Statements, out var trimmed))
+        if (_trailingJumps && TryDropTrailingJump(result, result.Statements, out var trimmed))
         {
             result = result.WithStatements(trimmed);
             modified = true;
@@ -166,10 +204,11 @@ internal sealed partial class CfgRewriter : CSharpSyntaxRewriter
             foreach (var s in output) result.Add(s);
         }
 
+        if (MergeSameTypeDeclarations(result)) modified = true;
         if (RemoveDeadCode(result)) modified = true;
-        if (_cleanup && RemoveEmpties(result, inSection)) modified = true;
-        if (_constFold && FoldBoolReturns(result)) modified = true;
-        if (_cleanup && CleanupLabelsAndGotos(result)) modified = true;
+        if (_emptyRemoval && RemoveEmpties(result, inSection)) modified = true;
+        if (_boolFold && FoldBoolReturns(result)) modified = true;
+        if (_gotoCleanup && CleanupLabelsAndGotos(result)) modified = true;
 
         if (inSection && result.Count == 0)
         {
@@ -195,20 +234,26 @@ internal sealed partial class CfgRewriter : CSharpSyntaxRewriter
         switch (stmt)
         {
             case EmptyStatementSyntax _:
-                if (_cleanup) { Bump(Verdict.SafeEmpty, stmt); Changed = true; return; }
+                if (_emptyRemoval) { Bump(Verdict.SafeEmpty, stmt); Changed = true; return; }
                 output.Add(stmt);
                 return;
 
             case BlockSyntax b when b.Statements.Count == 0:
-                if (_cleanup) { Bump(Verdict.SafeEmpty, stmt); Changed = true; return; }
+                if (_emptyRemoval) { Bump(Verdict.SafeEmpty, stmt); Changed = true; return; }
                 output.Add(stmt);
                 return;
 
-            case ExpressionStatementSyntax es when _constFold && TryGetSelfAssignment(es.Expression, out _):
+            case ExpressionStatementSyntax es when TrySplitChainAssignment(es, output):
+                Bump(Verdict.SafeChainSplit, stmt); Changed = true; return;
+
+            case ExpressionStatementSyntax es when _identityFold && TryGetSelfAssignment(es.Expression, out _):
                 Bump(Verdict.SafeIdentityFold, stmt); Changed = true; return;
 
             case ExpressionStatementSyntax es when TryDropEmptyProxyCall(es):
                 Bump(Verdict.SafeProxyInline, stmt); Changed = true; return;
+
+            case ExpressionStatementSyntax es when _stripDebugLog && TryStripDebugLog(es):
+                Bump(Verdict.SafeStripDebugLog, stmt); Changed = true; return;
 
             case IfStatementSyntax iff:
                 if (TrySimplifyIf(iff, output)) { Changed = true; return; }
@@ -217,7 +262,7 @@ internal sealed partial class CfgRewriter : CSharpSyntaxRewriter
 
             case WhileStatementSyntax w:
                 {
-                    if (_constFold && ConstEval.TryBool(w.Condition, out bool wcond) && !wcond)
+                    if (_constCondition && ConstEval.TryBool(w.Condition, out bool wcond) && !wcond)
                     {
                         if (_gotoLabels.Count > 0 && HasTargetedLabel(w)) { output.Add(w); return; }
                         Bump(Verdict.SafeConstCondition, w);
@@ -253,13 +298,13 @@ internal sealed partial class CfgRewriter : CSharpSyntaxRewriter
                 }
 
             case DoStatementSyntax d:
-                if (_constFold && TrySimplifyDo(d, output)) { Changed = true; return; }
+                if (_constCondition && TrySimplifyDo(d, output)) { Changed = true; return; }
                 output.Add(d);
                 return;
 
             case SwitchStatementSyntax sw:
                 if (leadingSwitch) { output.Add(sw); return; }
-                if (_constFold && TrySimplifyConstSwitch(sw, out var repl))
+                if (_constSwitch && TrySimplifyConstSwitch(sw, out var repl))
                 {
                     Bump(Verdict.SafeConstSwitch, sw);
                     output.AddRange(repl);
@@ -276,6 +321,61 @@ internal sealed partial class CfgRewriter : CSharpSyntaxRewriter
         }
     }
 
+    // a = (b = (c = expr));  ->  c = expr; b = c; a = b;
+    // Only plain identifier targets (their evaluation has no side effects) and distinct
+    // names, so the original right-to-left order and implicit conversions are preserved.
+    // Splitting lets the later const-local/range passes see every assignment on its own.
+    private bool TrySplitChainAssignment(ExpressionStatementSyntax es, List<StatementSyntax> output)
+    {
+        if (!_cleanup || !_advanced || _fast) return false;
+        if (!(es.Expression is AssignmentExpressionSyntax top) ||
+            !top.IsKind(SyntaxKind.SimpleAssignmentExpression)) return false;
+
+        var targets = new List<string>();
+        var targetIds = new List<IdentifierNameSyntax>();
+        AssignmentExpressionSyntax current = top;
+        ExpressionSyntax rhs;
+        while (true)
+        {
+            if (!(current.Left is IdentifierNameSyntax id)) return false;
+            targets.Add(id.Identifier.ValueText);
+            targetIds.Add(id);
+            var right = ConstEval.Unparen(current.Right);
+            if (right is AssignmentExpressionSyntax next &&
+                next.IsKind(SyntaxKind.SimpleAssignmentExpression))
+            {
+                current = next;
+                continue;
+            }
+            rhs = current.Right;
+            break;
+        }
+        if (targets.Count < 2) return false;
+
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string t in targets)
+            if (!seen.Add(t)) return false;
+
+        // Splitting re-reads every intermediate target (`A = B;` reads B), so each
+        // target must be a plain local/parameter/field. A property target would
+        // gain an extra getter call and could observe a different value.
+        foreach (var idNode in targetIds)
+            if (!TryGetDeclaredValueType(idNode, out _)) return false;
+
+        for (int i = targets.Count - 1; i >= 0; i--)
+        {
+            ExpressionSyntax value = i == targets.Count - 1
+                ? rhs
+                : (ExpressionSyntax)SyntaxFactory.IdentifierName(targets[i + 1]);
+            var assign = SyntaxFactory.AssignmentExpression(
+                SyntaxKind.SimpleAssignmentExpression,
+                SyntaxFactory.IdentifierName(targets[i]), value);
+            output.Add(SyntaxFactory.ExpressionStatement(assign));
+        }
+        TransferTrivia(output, es, output.Count);
+        return true;
+    }
+
     private static void TransferTrivia(List<StatementSyntax> output, StatementSyntax original, int count)
     {
         if (count <= 0 || output.Count < count) return;
@@ -286,7 +386,7 @@ internal sealed partial class CfgRewriter : CSharpSyntaxRewriter
             output[output.Count - 1].GetTrailingTrivia().AddRange(original.GetTrailingTrivia()));
     }
 
-    private bool IsLeadingSwitchOfTrueLoop(SwitchStatementSyntax sw)
+    private static bool IsLeadingSwitchOfTrueLoop(SwitchStatementSyntax sw)
     {
         if (!(sw.Parent is BlockSyntax b) || !(b.Parent is WhileStatementSyntax w)) return false;
         if (!IsTrueLoop(w)) return false;
@@ -308,37 +408,40 @@ internal sealed partial class CfgRewriter : CSharpSyntaxRewriter
 
         if (!ConstEval.TryBool(iff.Condition, out bool cond))
         {
-            if (!_cleanup) return false;
+            if (!_emptyRemoval && !_elseFlatten) return false;
             // drop an empty branch, but only when the condition is pure
             bool thenEmpty = IsEmpty(iff.Statement);
             bool elseEmpty = iff.Else == null || IsEmpty(iff.Else.Statement);
-            if (thenEmpty && elseEmpty)
+            if (_emptyRemoval && thenEmpty && elseEmpty)
             {
-                if (!ConstEval.IsPure(iff.Condition)) return false;
+                if (!ConstEval.IsPure(iff.Condition, IsPureIdentifier, ResolvePureIdentifierType)) return false;
                 Bump(Verdict.SafeEmpty, iff);
                 return true; // output nothing
             }
-            if (thenEmpty)
+            if (_emptyRemoval && thenEmpty)
             {
-                if (!ConstEval.IsPure(iff.Condition)) return false;
-                var elseStmt = iff.Else!.Statement;
-                EmitBranch(output, elseStmt, iff);
-                Bump(Verdict.SafeConstCondition, iff);
+                // if (c) { } else B  ->  if (!c) B. The condition is still evaluated
+                // exactly once, so even an impure condition (property, call) is safe here.
+                output.Add(iff.WithCondition(Negate(iff.Condition))
+                               .WithStatement(iff.Else!.Statement)
+                               .WithElse(null)
+                               .WithTriviaFrom(iff));
+                Bump(Verdict.SafeEmpty, iff);
                 return true;
             }
-            if (elseEmpty && iff.Else != null)
+            if (_emptyRemoval && elseEmpty && iff.Else != null)
             {
                 output.Add(iff.WithElse(null).WithTriviaFrom(iff));
                 Bump(Verdict.SafeEmpty, iff);
                 return true;
             }
             // if (c) { ...; return; } else { ... } ->  if (c) { ...; return; }  { ... }
-            if (TryFlattenElse(iff, output)) return true;
+            if (_elseFlatten && TryFlattenElse(iff, output)) return true;
             return false;
         }
 
         var branch = cond ? iff.Statement : iff.Else?.Statement;
-        if (!_constFold) return false;
+        if (!_constCondition) return false;
         if (branch == null || IsEmpty(branch)) { Bump(Verdict.SafeConstCondition, iff); return true; }
         EmitBranch(output, branch, iff);
         Bump(Verdict.SafeConstCondition, iff);
@@ -348,7 +451,7 @@ internal sealed partial class CfgRewriter : CSharpSyntaxRewriter
     private static bool IsEmpty(StatementSyntax? s)
         => s == null || s is EmptyStatementSyntax || (s is BlockSyntax b && b.Statements.All(x => x is EmptyStatementSyntax));
 
-    private void EmitBranch(List<StatementSyntax> output, StatementSyntax branch, StatementSyntax original)
+    private static void EmitBranch(List<StatementSyntax> output, StatementSyntax branch, StatementSyntax original)
     {
         int before = output.Count;
         if (branch is BlockSyntax blk)
@@ -373,7 +476,7 @@ internal sealed partial class CfgRewriter : CSharpSyntaxRewriter
 
     private bool TrySimplifyDo(DoStatementSyntax d, List<StatementSyntax> output)
     {
-        if (!_constFold) return false;
+        if (!_constCondition) return false;
         if (d.ContainsDirectives) return false;
         if (!ConstEval.TryBool(d.Condition, out bool cond) || cond) return false;
 
@@ -397,7 +500,7 @@ internal sealed partial class CfgRewriter : CSharpSyntaxRewriter
     private bool TrySimplifyConstSwitch(SwitchStatementSyntax sw, out List<StatementSyntax> repl)
     {
         repl = new List<StatementSyntax>();
-        if (!_constFold) return false;
+        if (!_constSwitch) return false;
         if (sw.ContainsDirectives) return false;
         if (_gotoLabels.Count > 0 && HasTargetedLabel(sw)) return false;
         if (!ConstEval.TryInt(sw.Expression, out long selector)) return false;
@@ -455,12 +558,13 @@ internal sealed partial class CfgRewriter : CSharpSyntaxRewriter
         while (idx < stmts.Count && ConstEval.IsDeadIf(stmts[idx])) idx++;
         if (idx >= stmts.Count || !(stmts[idx] is SwitchStatementSyntax sw))
         {
+            if (!_unwrapLoops) return Decision.Of(Verdict.None);
             var single = TrySinglePassLoop(loop, stmts);
             return single ?? Decision.Of(Verdict.SkipNotSwitch);
         }
 
         if (ConstEval.TryInt(sw.Expression, out long selector))
-            return UnwrapConstantLoop(loop, sw, selector, idx, stmts);
+            return _unwrapLoops ? UnwrapConstantLoop(loop, sw, selector, idx, stmts) : Decision.Of(Verdict.None);
 
         if (sw.Expression is IdentifierNameSyntax id)
             return DecideStateMachine(loop, sw, id.Identifier.ValueText, idx, stmts, prev, parentList, parentIndex);
@@ -468,7 +572,7 @@ internal sealed partial class CfgRewriter : CSharpSyntaxRewriter
         return Decision.Of(Verdict.SkipVariable);
     }
 
-    private Decision UnwrapConstantLoop(WhileStatementSyntax loop, SwitchStatementSyntax sw,
+    private static Decision UnwrapConstantLoop(WhileStatementSyntax loop, SwitchStatementSyntax sw,
                                         long selector, int idx, SyntaxList<StatementSyntax> stmts)
     {
         SwitchSectionSyntax? selected = null, deflt = null;
@@ -579,22 +683,14 @@ internal sealed partial class CfgRewriter : CSharpSyntaxRewriter
             if (sec == chosen) continue;
             foreach (var s in sec.Statements)
             {
-                if (s is LocalDeclarationStatementSyntax ld)
+                // DeclaredNames scans the whole subtree, so out-vars and
+                // deconstruction variables in nested statements (e.g. an `if`
+                // condition) of other sections are collected too.
+                foreach (var name in DeclaredNames(s))
                 {
                     foreign ??= new HashSet<string>();
-                    foreach (var v in ld.Declaration.Variables) foreign.Add(v.Identifier.ValueText);
+                    foreign.Add(name);
                 }
-                else if (s is LocalFunctionStatementSyntax lf)
-                {
-                    foreign ??= new HashSet<string>();
-                    foreign.Add(lf.Identifier.ValueText);
-                }
-                if (s is ExpressionStatementSyntax || s is LocalDeclarationStatementSyntax)
-                    foreach (var des in s.DescendantNodes().OfType<SingleVariableDesignationSyntax>())
-                    {
-                        foreign ??= new HashSet<string>();
-                        foreign.Add(des.Identifier.ValueText);
-                    }
             }
         }
         if (foreign == null) return false;
@@ -667,9 +763,124 @@ internal sealed partial class CfgRewriter : CSharpSyntaxRewriter
         return false;
     }
 
+    // int a = Foo(); int b = Bar();  ->  int a = Foo(), b = Bar();
+    // Only consecutive declarations with the exact same type text, at most 7 declarators
+    // per merged declaration. Barriers: modifiers (const), using/ref declarations, var,
+    // int/bool constant initializers (left for const-local substitution), and any
+    // initializer referencing a variable of the merged group (binding safety).
+    private bool MergeSameTypeDeclarations(List<StatementSyntax> list)
+    {
+        if (!_mergeDecls) return false;
+        bool changed = false;
+        int i = 0;
+        while (i < list.Count)
+        {
+            if (!IsMergeableDecl(list[i], out string typeText, out var firstDecls))
+            {
+                i++;
+                continue;
+            }
+
+            var group = new List<VariableDeclaratorSyntax>(firstDecls);
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var d in group) names.Add(d.Identifier.ValueText);
+            int groupStatements = 1;
+            int j = i + 1;
+            while (j < list.Count && group.Count < 7 &&
+                   IsMergeableDecl(list[j], out string t2, out var d2) && t2 == typeText &&
+                   group.Count + d2.Count <= 7)
+            {
+                var combined = new HashSet<string>(names, StringComparer.Ordinal);
+                foreach (var d in d2) combined.Add(d.Identifier.ValueText);
+                if (InitializersReferenceAny(group, combined) || InitializersReferenceAny(d2, combined))
+                    break;
+                group.AddRange(d2);
+                foreach (var d in d2) names.Add(d.Identifier.ValueText);
+                groupStatements++;
+                j++;
+            }
+
+            if (groupStatements < 2)
+            {
+                i++;
+                continue;
+            }
+
+            var first = (LocalDeclarationStatementSyntax)list[i];
+            var merged = new List<VariableDeclaratorSyntax>(group.Count);
+            for (int k = 0; k < group.Count; k++)
+            {
+                var d = group[k];
+                if (k > 0) d = d.WithLeadingTrivia(SyntaxFactory.TriviaList(SyntaxFactory.Space));
+                if (k < group.Count - 1) d = d.WithTrailingTrivia(default(SyntaxTriviaList));
+                merged.Add(d);
+            }
+            var declaration = SyntaxFactory.VariableDeclaration(
+                first.Declaration.Type, SyntaxFactory.SeparatedList(merged));
+            list[i] = first.WithDeclaration(declaration);
+            list.RemoveRange(i + 1, groupStatements - 1);
+            Bump(Verdict.SafeMergeDecl, first);
+            changed = true;
+            i++;
+        }
+        return changed;
+    }
+
+    private static bool IsMergeableDecl(StatementSyntax stmt, out string typeText,
+                                        out List<VariableDeclaratorSyntax> declarators)
+    {
+        typeText = "";
+        declarators = new List<VariableDeclaratorSyntax>();
+        if (!(stmt is LocalDeclarationStatementSyntax ld)) return false;
+        if (!ld.UsingKeyword.IsKind(SyntaxKind.None)) return false;
+        if (ld.Modifiers.Count != 0) return false;
+        if (ld.Declaration.Type is RefTypeSyntax) return false;
+        typeText = ld.Declaration.Type.WithoutTrivia().ToString();
+        if (typeText == "var") return false;
+        foreach (var d in ld.Declaration.Variables)
+        {
+            if (d.ArgumentList != null) return false;
+            if (d.Initializer != null)
+            {
+                var cv = ConstEval.Eval(d.Initializer.Value);
+                if (cv.IsKnown && (cv.IsInt || cv.IsBool)) return false;
+            }
+            declarators.Add(d);
+        }
+        return declarators.Count > 0;
+    }
+
+    private static bool InitializersReferenceAny(List<VariableDeclaratorSyntax> declarators,
+                                                 HashSet<string> names)
+    {
+        foreach (var d in declarators)
+        {
+            if (d.Initializer == null) continue;
+            foreach (var id in d.Initializer.Value.DescendantNodesAndSelf()
+                         .OfType<IdentifierNameSyntax>())
+                if (names.Contains(id.Identifier.ValueText)) return true;
+        }
+        return false;
+    }
+
     private bool RemoveDeadCode(List<StatementSyntax> list)
     {
         if (!_deadCode) return false;
+
+        // A declaration in dead code can still be referenced from a preserved
+        // targeted label (or a preserved local function) further down the list:
+        // `goto L; return; int x; L: x = 5; return x;` compiles, and deleting
+        // the declaration would leave `x` undeclared. Preserve any declaration
+        // whose name is read by a later statement in this list.
+        bool ReferencedLater(int fromIndex, string name)
+        {
+            for (int k = fromIndex + 1; k < list.Count; k++)
+                foreach (var idn in list[k].DescendantNodesAndSelf().OfType<IdentifierNameSyntax>())
+                    if (idn.Identifier.ValueText == name && !IsNamePosition(idn))
+                        return true;
+            return false;
+        }
+
         bool dead = false;
         int w = 0;
         for (int r = 0; r < list.Count; r++)
@@ -679,7 +890,13 @@ internal sealed partial class CfgRewriter : CSharpSyntaxRewriter
             bool targeted = label != null && _gotoLabels.Contains(label.Identifier.ValueText);
             bool localFunc = s is LocalFunctionStatementSyntax;
 
-            if (dead && !localFunc && !targeted)
+            // Unity special dead code: declarations and labels after a terminator are
+            // preserved (and processing resumes after them) instead of being deleted.
+            bool preserve = _specialDeadCode &&
+                            (s is LocalDeclarationStatementSyntax || label != null);
+            bool rescueDecl = s is LocalDeclarationStatementSyntax rescueLd &&
+                              rescueLd.Declaration.Variables.Any(v => ReferencedLater(r, v.Identifier.ValueText));
+            if (dead && !localFunc && !targeted && !preserve && !rescueDecl)
             {
                 Bump(Verdict.SafeDeadCode, s);
                 continue;
@@ -717,7 +934,7 @@ internal sealed partial class CfgRewriter : CSharpSyntaxRewriter
         return false;
     }
 
-    private bool RemoveEmpties(List<StatementSyntax> list, bool inSection)
+    private static bool RemoveEmpties(List<StatementSyntax> list, bool inSection)
     {
         int w = 0;
         bool changed = false;

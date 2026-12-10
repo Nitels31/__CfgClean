@@ -1,9 +1,14 @@
 // CfgClean v3 - user interface localization.
 //
-// Every string lives in a separate JSON file (lang/en.json, uk.json, de.json, pl.json):
-//   * first the copy next to CfgClean.exe (lang/*.json), so it can be edited without a rebuild;
-//   * then %APPDATA%\CfgClean\lang\*.json, so a user can override a shipped translation;
-//   * finally the embedded copy of the same files, so a single .exe still works.
+// Only the WinForms interface is localized. Console output, log lines and the text
+// reports always use L.E(), which reads the English catalog regardless of the
+// selected UI language.
+//
+// Every string lives in a separate JSON file (lang/en.json, uk.json, de.json, pl.json),
+// merged in this order (later sources override earlier ones):
+//   * the embedded copy inside CfgClean.exe (so a single .exe still works);
+//   * then the copy next to CfgClean.exe (lang/*.json), so it can be edited without a rebuild;
+//   * then %APPDATA%\CfgClean\lang\*.json, so a user can override a shipped translation.
 // A malformed file is reported in L.LoadIssues and the next source is tried.
 using System;
 using System.Collections.Generic;
@@ -68,6 +73,9 @@ internal static class L
     public static string T(string key) => Get(key, _resolved);
 
     public static string T(string key, UiLanguage language) => Get(key, ResolveCode(language));
+
+    // Console output, logs and reports are always English, independent of the UI language.
+    public static string E(string key) => Get(key, "en");
 
     private static string Get(string key, string code)
     {
@@ -203,7 +211,7 @@ internal static class L
         var map = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var property in strings.EnumerateObject())
         {
-            if (property.Name.StartsWith("_", StringComparison.Ordinal)) continue;
+            if (property.Name.StartsWith('_')) continue;
             if (property.Value.ValueKind != JsonValueKind.String) continue;
             string? value = property.Value.GetString();
             if (value != null) map[property.Name] = value;

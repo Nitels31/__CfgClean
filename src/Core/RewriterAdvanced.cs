@@ -22,14 +22,14 @@ internal sealed partial class CfgRewriter
                 Changed = true;
                 return ConstEval.IntLiteral(v).WithTriviaFrom(visited);
             }
-            if (TrySimplifyIdentity(visited, out var simplified))
+            if (_identityFold && TrySimplifyIdentity(visited, out var simplified))
             {
                 Bump(Verdict.SafeIdentityFold, visited);
                 Changed = true;
                 return simplified.WithTriviaFrom(visited);
             }
         }
-        if (TrySimplifyBool(visited, out var boolSimplified))
+        if (_boolFold && TrySimplifyBool(visited, out var boolSimplified))
         {
             Bump(Verdict.SafeBoolFold, visited);
             Changed = true;
@@ -56,16 +56,18 @@ internal sealed partial class CfgRewriter
         bool shr = k == SyntaxKind.RightShiftExpression;
         if (!(add || sub || mul || div || or || xor || and || shl || shr)) return false;
 
-        if (TryIntLiteral(node.Right, out long rv) && IsIdentityInteger(node.Left))
+        if (TryIntLiteral(node.Right, out long rv) &&
+            TryIdentityOperand(node.Left, out bool leftLong) && LiteralMatchesOperand(node.Right, leftLong))
         {
             if (rv == 0 && (add || sub || or || xor || shl || shr)) { result = node.Left; return true; }
             if (rv == 1 && (mul || div)) { result = node.Left; return true; }
             if (rv == -1 && and) { result = node.Left; return true; }
         }
-        if (TryIntLiteral(node.Left, out long lv) && IsIdentityInteger(node.Right))
+        if (TryIntLiteral(node.Left, out long lv) &&
+            TryIdentityOperand(node.Right, out bool rightLong) && LiteralMatchesOperand(node.Left, rightLong))
         {
             if (lv == 1 && mul) { result = node.Right; return true; }
-            if (lv == 0 && (or || xor) && IsSignedIdentityInteger(node.Right)) { result = node.Right; return true; }
+            if (lv == 0 && (or || xor)) { result = node.Right; return true; }
         }
         return false;
     }
@@ -100,25 +102,39 @@ internal sealed partial class CfgRewriter
         return false;
     }
 
-    private static bool IsIdentityInteger(ExpressionSyntax e)
+    // Only signed int/long operands are safe: `uintValue & -1` (and `uintValue + 0`,
+    // `uintValue * 1`, ...) promotes both sides to long, so dropping the constant would
+    // silently change the expression's static type from long to uint.
+    // The operand must be an int/long local, parameter or field; isLong tells
+    // whether its declared type is long.
+    private static bool TryIdentityOperand(ExpressionSyntax e, out bool isLong)
     {
+        isLong = false;
         while (e is ParenthesizedExpressionSyntax p) e = p.Expression;
         if (!(e is IdentifierNameSyntax id)) return false;
         if (!TryGetDeclaredValueType(id, out var type) || type == null) return false;
         if (!(type is PredefinedTypeSyntax pt)) return false;
         var k = pt.Keyword.Kind();
-        return k == SyntaxKind.IntKeyword || k == SyntaxKind.UIntKeyword ||
-               k == SyntaxKind.LongKeyword || k == SyntaxKind.ULongKeyword;
+        if (k == SyntaxKind.IntKeyword) return true;
+        if (k == SyntaxKind.LongKeyword) { isLong = true; return true; }
+        return false;
     }
 
-    private static bool IsSignedIdentityInteger(ExpressionSyntax e)
+    // Dropping the literal must not change the expression's static type:
+    // `intValue + 0L` is a long, so it may only be dropped for a long operand.
+    // An int literal is safe for both (int op int = int, long op int = long).
+    private static bool LiteralMatchesOperand(ExpressionSyntax e, bool operandLong)
     {
-        while (e is ParenthesizedExpressionSyntax p) e = p.Expression;
-        if (!(e is IdentifierNameSyntax id)) return false;
-        if (!TryGetDeclaredValueType(id, out var type) || type == null) return false;
-        if (!(type is PredefinedTypeSyntax pt)) return false;
-        var k = pt.Keyword.Kind();
-        return k == SyntaxKind.IntKeyword || k == SyntaxKind.LongKeyword;
+        e = ConstEval.Unparen(e);
+        if (e is PrefixUnaryExpressionSyntax pu &&
+            (pu.IsKind(SyntaxKind.UnaryMinusExpression) || pu.IsKind(SyntaxKind.UnaryPlusExpression)))
+            return LiteralMatchesOperand(pu.Operand, operandLong);
+        if (e is LiteralExpressionSyntax lit && lit.IsKind(SyntaxKind.NumericLiteralExpression))
+        {
+            if (lit.Token.Value is int) return true;
+            return operandLong && lit.Token.Value is long;
+        }
+        return false;
     }
 
     // Resolve the declaration of a bare identifier (local, foreach variable, parameter,
@@ -230,14 +246,14 @@ internal sealed partial class CfgRewriter
     private static bool InCheckedContext(SyntaxNode n)
     {
         for (var p = n.Parent; p != null; p = p.Parent)
-            if (p is CheckedExpressionSyntax) return true;
+            if (p is CheckedExpressionSyntax || p is CheckedStatementSyntax) return true;
         return false;
     }
 
     public override SyntaxNode? VisitConditionalExpression(ConditionalExpressionSyntax node)
     {
         var visited = (ConditionalExpressionSyntax)base.VisitConditionalExpression(node)!;
-        if (!_constFold) return visited;
+        if (!_constCondition) return visited;
         if (visited.ContainsDirectives) return visited;
         if (!ConstEval.TryBool(visited.Condition, out bool c)) return visited;
 
@@ -254,6 +270,8 @@ internal sealed partial class CfgRewriter
         public int Arity;
         public string ReturnType = "";
         public string[] ParamTypes = Array.Empty<string>();
+        public TypeSyntax? ReturnTypeNode;
+        public TypeSyntax[] ParamTypeNodes = Array.Empty<TypeSyntax>();
         public InvocationExpressionSyntax? Template;
         public ExpressionSyntax? Body;
         public string[] ParamNames = Array.Empty<string>();
@@ -302,6 +320,7 @@ internal sealed partial class CfgRewriter
         var nameCounts = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var m in methods)
         {
+            _ct.ThrowIfCancellationRequested();
             var k = Key(m.Identifier.ValueText, m.ParameterList?.Parameters.Count ?? 0);
             if (!byKey.TryGetValue(k, out var l)) byKey[k] = l = new List<MethodDeclarationSyntax>();
             l.Add(m);
@@ -311,6 +330,7 @@ internal sealed partial class CfgRewriter
 
         foreach (var m in methods)
         {
+            _ct.ThrowIfCancellationRequested();
             // the proxy name must be unique in the whole tree (any arity) to avoid overload confusion
             if (!nameCounts.TryGetValue(m.Identifier.ValueText, out int nc) || nc != 1) continue;
             if (m.TypeParameterList != null || m.AttributeLists.Count != 0) continue;
@@ -330,6 +350,8 @@ internal sealed partial class CfgRewriter
                     Arity = ps.Length,
                     ReturnType = "void",
                     ParamTypes = ps.Select(p => TypeText(p.Type!)).ToArray(),
+                    ParamTypeNodes = ps.Select(p => p.Type!.WithoutTrivia()).ToArray(),
+                    ReturnTypeNode = m.ReturnType.WithoutTrivia(),
                     EmptyVoid = true,
                     ContainingType = containingType,
                 };
@@ -373,6 +395,8 @@ internal sealed partial class CfgRewriter
                     Arity = ps.Length,
                     ReturnType = RetText(m),
                     ParamTypes = ps.Select(p => TypeText(p.Type!)).ToArray(),
+                    ParamTypeNodes = ps.Select(p => p.Type!.WithoutTrivia()).ToArray(),
+                    ReturnTypeNode = m.ReturnType.WithoutTrivia(),
                     Template = call,
                     ContainingType = containingType,
                 };
@@ -389,6 +413,8 @@ internal sealed partial class CfgRewriter
                     Arity = ps.Length,
                     ReturnType = RetText(m),
                     ParamTypes = ps.Select(p => TypeText(p.Type!)).ToArray(),
+                    ParamTypeNodes = ps.Select(p => p.Type!.WithoutTrivia()).ToArray(),
+                    ReturnTypeNode = m.ReturnType.WithoutTrivia(),
                     Body = expr,
                     ParamNames = ps.Select(p => p.Identifier.ValueText).ToArray(),
                     ContainingType = containingType,
@@ -404,6 +430,7 @@ internal sealed partial class CfgRewriter
             grew = false;
             foreach (var p in _proxies.Values)
             {
+                _ct.ThrowIfCancellationRequested();
                 if (p.EmptyVoid || p.Template == null) continue;
                 if (!(p.Template.Expression is IdentifierNameSyntax targetId)) continue;
                 if (!_proxies.TryGetValue(Key(targetId.Identifier.ValueText, p.Arity), out var target)) continue;
@@ -412,6 +439,30 @@ internal sealed partial class CfgRewriter
                 grew = true;
             }
         } while (grew);
+
+        // Drop template proxies that forward in a cycle (A -> B -> A): inlining
+        // them would ping-pong between the two calls until the pass limit.
+        var cyclic = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var p in _proxies.Values.ToList())
+        {
+            if (p.Template == null) continue;
+            var chain = new List<string>();
+            string curKey = Key(p.Name, p.Arity);
+            while (true)
+            {
+                int idx = chain.IndexOf(curKey);
+                if (idx >= 0)
+                {
+                    for (int k = idx; k < chain.Count; k++) cyclic.Add(chain[k]);
+                    break;
+                }
+                chain.Add(curKey);
+                if (!_proxies.TryGetValue(curKey, out var cp) || cp.Template == null) break;
+                if (!(cp.Template.Expression is IdentifierNameSyntax tid)) break;
+                curKey = Key(tid.Identifier.ValueText, cp.Arity);
+            }
+        }
+        foreach (string key in cyclic) _proxies.Remove(key);
     }
 
     // An expression built only from the method's parameters, literals and side-effect-free
@@ -480,10 +531,15 @@ internal sealed partial class CfgRewriter
         if (callType == null || !ReferenceEquals(callType, p.ContainingType)) return visited;
 
         if (IsShadowedAt(visited, id.Identifier.ValueText)) return visited;
-        if (InsideProxyDefinition(visited)) return visited;
+        if (InsideProxyDefinition(visited, p)) return visited;
 
         if (p.Template != null)
         {
+            // The inlined target call must bind to the same method at this call
+            // site: a local/parameter/local function with the target's name
+            // would capture it and change the call's meaning.
+            if (p.Template.Expression is IdentifierNameSyntax targetId &&
+                IsShadowedAt(visited, targetId.Identifier.ValueText)) return visited;
             var inlined = p.Template.WithArgumentList(visited.ArgumentList).WithTriviaFrom(visited);
             Bump(Verdict.SafeProxyInline, visited);
             Changed = true;
@@ -493,17 +549,57 @@ internal sealed partial class CfgRewriter
         // Body-based inlining: every argument must be pure, otherwise repeating it (or reordering
         // it) inside the expression could change evaluation semantics.
         foreach (var a in visited.ArgumentList.Arguments)
-            if (!ConstEval.IsPure(a.Expression)) return visited;
+            if (!ConstEval.IsPure(a.Expression, IsPureIdentifier, ResolvePureIdentifierType)) return visited;
+
+        // The implicit parameter/return conversions are made explicit so the
+        // static result type does not change (e.g. `static long F(int x) => x;`
+        // must stay long, and `static long F(int x) => x + 1;` must stay long).
+        // For an identity proxy the returned parameter gets the same treatment:
+        // `(long)((int)arg)` replicates the original conversion chain exactly.
+        bool identity = ConstEval.Unparen(p.Body!) is IdentifierNameSyntax bodyId &&
+                        p.ParamNames.Any(n => n == bodyId.Identifier.ValueText);
+        int returnedParam = -1;
+        if (identity)
+        {
+            var bid = (IdentifierNameSyntax)ConstEval.Unparen(p.Body!);
+            for (int i = 0; i < p.ParamNames.Length; i++)
+                if (p.ParamNames[i] == bid.Identifier.ValueText) { returnedParam = i; break; }
+        }
+        // Built-in parameter/return types keep the implicit conversions free of user-defined
+        // conversion side effects, so it is safe to drop unused arguments and to cast.
+        if (p.ReturnTypeNode == null || !ConstEval.IsBuiltInType(p.ReturnTypeNode)) return visited;
+        foreach (var t in p.ParamTypeNodes)
+            if (!ConstEval.IsBuiltInType(t)) return visited;
+
+        bool returnDiffers = identity && returnedParam >= 0 && returnedParam < p.ParamTypeNodes.Length &&
+                             TypeText(p.ParamTypeNodes[returnedParam]) != TypeText(p.ReturnTypeNode);
 
         var map = new Dictionary<string, ExpressionSyntax>(StringComparer.Ordinal);
         for (int i = 0; i < p.ParamNames.Length && i < visited.ArgumentList.Arguments.Count; i++)
-            map[p.ParamNames[i]] = visited.ArgumentList.Arguments[i].Expression;
+        {
+            var argExpr = visited.ArgumentList.Arguments[i].Expression;
+            // Cast the argument to the parameter type when the body will use
+            // it as that type. For an identity proxy whose parameter type is
+            // the return type, the call-site context already applies exactly
+            // that conversion, so no cast is inserted (it would only obscure
+            // the expression for later passes).
+            if ((!identity || (i == returnedParam && returnDiffers)) && i < p.ParamTypeNodes.Length)
+                argExpr = CastTo(p.ParamTypeNodes[i], argExpr);
+            map[p.ParamNames[i]] = argExpr;
+        }
 
         var expr = (ExpressionSyntax)new ParameterSubstituter(map).Visit(p.Body!)!;
+        if ((!identity || returnDiffers) && p.ReturnTypeNode != null)
+            expr = CastTo(p.ReturnTypeNode, expr);
         Bump(Verdict.SafeProxyInline, visited);
         Changed = true;
         return expr.WithTriviaFrom(visited);
     }
+
+    private static CastExpressionSyntax CastTo(TypeSyntax type, ExpressionSyntax expression)
+        => SyntaxFactory.CastExpression(type.WithoutTrivia(),
+                SyntaxFactory.ParenthesizedExpression(expression.WithoutTrivia()))
+            .WithTriviaFrom(expression);
 
     private sealed class ParameterSubstituter : CSharpSyntaxRewriter
     {
@@ -531,7 +627,7 @@ internal sealed partial class CfgRewriter
 
         foreach (var a in inv.ArgumentList.Arguments)
             if (a.NameColon != null || !a.RefKindKeyword.IsKind(SyntaxKind.None) ||
-                !ConstEval.IsPure(a.Expression)) return false;
+                !ConstEval.IsPure(a.Expression, IsPureIdentifier, ResolvePureIdentifierType)) return false;
 
         var callType = es.Ancestors().OfType<TypeDeclarationSyntax>().FirstOrDefault();
         if (callType == null || !ReferenceEquals(callType, p.ContainingType)) return false;
@@ -539,6 +635,9 @@ internal sealed partial class CfgRewriter
         return true;
     }
 
+    // True when `name` at this node binds to a local/parameter/local function
+    // instead of a type member. Block-level declarations in enclosing blocks
+    // count too (a local function's scope is its whole enclosing block).
     private static bool IsShadowedAt(SyntaxNode node, string name)
     {
         for (var p = node.Parent; p != null; p = p.Parent)
@@ -548,20 +647,50 @@ internal sealed partial class CfgRewriter
                 case ParameterSyntax ps when ps.Identifier.ValueText == name: return true;
                 case VariableDeclaratorSyntax vd when vd.Identifier.ValueText == name: return true;
                 case SingleVariableDesignationSyntax sd when sd.Identifier.ValueText == name: return true;
-                case LocalFunctionStatementSyntax lf when lf.Identifier.ValueText == name: return true;
+                case LocalFunctionStatementSyntax lf when lf.Identifier.ValueText == name ||
+                    lf.ParameterList.Parameters.Any(prm => prm.Identifier.ValueText == name): return true;
                 case ForEachStatementSyntax fe when fe.Identifier.ValueText == name: return true;
                 case CatchDeclarationSyntax cd when cd.Identifier.ValueText == name: return true;
+                case BaseMethodDeclarationSyntax md when md.ParameterList.Parameters.Any(prm => prm.Identifier.ValueText == name): return true;
+                case SimpleLambdaExpressionSyntax sl when sl.Parameter.Identifier.ValueText == name: return true;
+                case ParenthesizedLambdaExpressionSyntax pl when pl.ParameterList.Parameters.Any(prm => prm.Identifier.ValueText == name): return true;
+                case ForStatementSyntax fs when fs.Declaration != null &&
+                    fs.Declaration.Variables.Any(v => v.Identifier.ValueText == name): return true;
+                case UsingStatementSyntax us when us.Declaration != null &&
+                    us.Declaration.Variables.Any(v => v.Identifier.ValueText == name): return true;
+                case BlockSyntax block:
+                    foreach (var stmt in block.Statements)
+                    {
+                        if (stmt is LocalDeclarationStatementSyntax ld &&
+                            ld.Declaration.Variables.Any(v => v.Identifier.ValueText == name)) return true;
+                        if (stmt is LocalFunctionStatementSyntax lf2 && lf2.Identifier.ValueText == name) return true;
+                    }
+                    break;
             }
         }
         return false;
     }
 
-    private bool InsideProxyDefinition(SyntaxNode node)
+    // Inlining rules inside proxy definitions:
+    //  - template forwarding inside another proxy's definition is allowed
+    //    (it keeps the definition a template call, and lets an entry wrapper
+    //    that itself forwards its parameters collapse along the chain);
+    //  - body inlining inside any proxy definition is blocked, because it
+    //    would rewrite the definition into a non-proxy shape (e.g. a cast)
+    //    and break every call site that relies on the definition as a link.
+    //  - a proxy's own definition is always off limits to itself.
+    private bool InsideProxyDefinition(SyntaxNode node, ProxyInfo p)
     {
-        for (var p = node.Parent; p != null; p = p.Parent)
-            if (p is MethodDeclarationSyntax m &&
+        for (var parent = node.Parent; parent != null; parent = parent.Parent)
+        {
+            if (!(parent is MethodDeclarationSyntax m)) continue;
+            bool isSelf = m.Identifier.ValueText == p.Name &&
+                          (m.ParameterList?.Parameters.Count ?? 0) == p.Arity;
+            if (isSelf) return true;
+            if (p.Template == null &&
                 _proxies.ContainsKey(Key(m.Identifier.ValueText, m.ParameterList?.Parameters.Count ?? 0)))
                 return true;
+        }
         return false;
     }
 
@@ -576,7 +705,7 @@ internal sealed partial class CfgRewriter
 
     private T RewriteConstFields<T>(T node) where T : TypeDeclarationSyntax
     {
-        if (!_constFold) return node;
+        if (!_constFields) return node;
         if (node.ContainsDirectives) return node;
 
         var map = CollectConstFields(node);
@@ -699,7 +828,7 @@ internal sealed partial class CfgRewriter
         {
             if (!_map.TryGetValue(node.Identifier.ValueText, out var rep)) return node;
             if (IsNamePosition(node)) return node;   // obj.field, List<T>, named arg, ...
-            if (IsWriteTarget(node)) return node;    // s = ..., s++, ref s
+            if (IsWriteTarget(node) || IsGotoLabel(node)) return node; // s = ..., (s, t) = ..., goto s
             return rep.WithTriviaFrom(node);
         }
 
@@ -753,7 +882,6 @@ internal sealed partial class CfgRewriter
 
     private static bool IsWriteTarget(IdentifierNameSyntax idn)
     {
-        if (idn.Parent is AssignmentExpressionSyntax asg && asg.Left == idn) return true;
         if (idn.Parent is PrefixUnaryExpressionSyntax pu &&
             (pu.IsKind(SyntaxKind.PreIncrementExpression) || pu.IsKind(SyntaxKind.PreDecrementExpression) ||
              pu.IsKind(SyntaxKind.AddressOfExpression)) && pu.Operand == idn) return true;
@@ -762,8 +890,26 @@ internal sealed partial class CfgRewriter
             post.Operand == idn) return true;
         if (idn.Parent is ArgumentSyntax arg && !arg.RefKindKeyword.IsKind(SyntaxKind.None)) return true;
         if (idn.Parent is RefExpressionSyntax) return true;
-        return false;
+
+        // Assignment targets, including tuple deconstruction: (a, b) = ... . Walk up through
+        // parentheses / tuple arguments so no identifier inside the left side is substituted.
+        SyntaxNode current = idn;
+        while (true)
+        {
+            if (current.Parent is ParenthesizedExpressionSyntax pe && pe.Expression == current)
+            { current = pe; continue; }
+            if (current.Parent is TupleExpressionSyntax te)
+            { current = te; continue; }
+            if (current.Parent is ArgumentSyntax a && a.Parent is TupleExpressionSyntax)
+            { current = a; continue; }
+            break;
+        }
+        return current.Parent is AssignmentExpressionSyntax asg && asg.Left == current;
     }
+
+    // goto label target: `goto s;` is an identifier but it does not read the local.
+    private static bool IsGotoLabel(IdentifierNameSyntax idn)
+        => idn.Parent is GotoStatementSyntax g && g.Expression == idn;
 
     private sealed class ConstFolder : CSharpSyntaxRewriter
     {
@@ -788,6 +934,7 @@ internal sealed partial class CfgRewriter
         int considered = 0;
         foreach (var s in block.Statements)
         {
+            _ct.ThrowIfCancellationRequested();
             if (considered >= 64) break;
             if (!(s is LocalDeclarationStatementSyntax ld)) continue;
             if (!ld.UsingKeyword.IsKind(SyntaxKind.None)) continue;
@@ -797,7 +944,7 @@ internal sealed partial class CfgRewriter
             considered++;
             var cv = ConstEval.Eval(v.Initializer.Value);
             if (!cv.IsKnown) continue;
-            if (!TryConstLocalType(ld.Declaration.Type, cv, out bool isBool)) continue;
+            if (!TryConstLocalType(ld.Declaration.Type, v.Initializer.Value, cv, out bool isBool)) continue;
 
             string name = v.Identifier.ValueText;
             if (map.ContainsKey(name)) continue;
@@ -817,6 +964,7 @@ internal sealed partial class CfgRewriter
         var stmts = new List<StatementSyntax>(block.Statements.Count);
         foreach (var s in block.Statements)
         {
+            _ct.ThrowIfCancellationRequested();
             if (decls.Contains(s)) continue;
             var subbed = (StatementSyntax)sub.Visit(s)!;
             stmts.Add((StatementSyntax)folder.Visit(subbed)!);
@@ -837,7 +985,7 @@ internal sealed partial class CfgRewriter
         return true;
     }
 
-    private static bool TryConstLocalType(TypeSyntax type, in ConstValue cv, out bool isBool)
+    private static bool TryConstLocalType(TypeSyntax type, ExpressionSyntax initializer, in ConstValue cv, out bool isBool)
     {
         isBool = false;
         if (type is PredefinedTypeSyntax pt)
@@ -848,18 +996,56 @@ internal sealed partial class CfgRewriter
         }
         if (type is IdentifierNameSyntax id && id.Identifier.ValueText == "var")
         {
-            if (cv.IsBool) { isBool = true; return true; }
-            return cv.IsInt && cv.Int32 && cv.Int >= int.MinValue && cv.Int <= int.MaxValue;
+            // `var` keeps the initializer's natural type. `var c = 'a'` is a char and
+            // `var s = (short)1` is a short, so replacing them with an int literal would
+            // change overload resolution / assignment compatibility. Only substitute when
+            // the initializer's inferred type is provably int or bool.
+            if (cv.IsBool)
+            {
+                if (!IsBoolValuedInitializer(initializer)) return false;
+                isBool = true;
+                return true;
+            }
+            if (!cv.IsInt || !cv.Int32 || cv.Int < int.MinValue || cv.Int > int.MaxValue) return false;
+            return IsIntValuedInitializer(initializer);
         }
         return false;
     }
 
-    private static bool IsNameSafe(BlockSyntax block, string name, SyntaxNode ownDecl)
+    private static bool IsBoolValuedInitializer(ExpressionSyntax e)
+    {
+        e = ConstEval.Unparen(e);
+        return e.IsKind(SyntaxKind.TrueLiteralExpression) || e.IsKind(SyntaxKind.FalseLiteralExpression);
+    }
+
+    private static bool IsIntValuedInitializer(ExpressionSyntax e)
+    {
+        e = ConstEval.Unparen(e);
+        if (e is LiteralExpressionSyntax lit)
+            return lit.IsKind(SyntaxKind.NumericLiteralExpression) && lit.Token.Value is int;
+
+        if (e is PrefixUnaryExpressionSyntax pu &&
+            (pu.IsKind(SyntaxKind.UnaryMinusExpression) || pu.IsKind(SyntaxKind.UnaryPlusExpression)))
+        {
+            var operand = ConstEval.Unparen(pu.Operand);
+            return operand is LiteralExpressionSyntax inner &&
+                   inner.IsKind(SyntaxKind.NumericLiteralExpression) &&
+                   inner.Token.Value is int;
+        }
+        return false;
+    }
+
+    private bool IsNameSafe(BlockSyntax block, string name, SyntaxNode ownDecl)
     {
         bool InOwn(SyntaxNode n) => n.SpanStart >= ownDecl.SpanStart && n.Span.End <= ownDecl.Span.End;
 
-        foreach (var n in block.DescendantNodes())
+        // One scan instead of two: declaration conflicts and unsafe identifier uses are
+        // both pure per-name predicates, so checking them in a single walk is equivalent
+        // and halves the cost on large method bodies.
+        int scanned = 0;
+        foreach (var n in block.DescendantNodesAndSelf())
         {
+            if ((++scanned & 0x3FF) == 0) _ct.ThrowIfCancellationRequested();
             if (InOwn(n)) continue;
             switch (n)
             {
@@ -876,15 +1062,12 @@ internal sealed partial class CfgRewriter
                 case LocalFunctionStatementSyntax lf when lf.Identifier.ValueText == name:
                     return false;
             }
-        }
 
-        foreach (var idn in block.DescendantNodes().OfType<IdentifierNameSyntax>())
-        {
-            if (idn.Identifier.ValueText != name || InOwn(idn)) continue;
+            if (!(n is IdentifierNameSyntax idn) || idn.Identifier.ValueText != name) continue;
 
             if (IsNamePosition(idn)) continue;
             if (idn.Ancestors().Any(a => a is PatternSyntax)) return false;
-            if (IsWriteTarget(idn)) return false;
+            if (IsWriteTarget(idn) || IsGotoLabel(idn)) return false;
 
             for (var a = idn.Parent; a != null; a = a.Parent)
             {
@@ -1002,6 +1185,7 @@ internal sealed partial class CfgRewriter
                               Dictionary<SwitchSectionSyntax, StateSection> cache, HashSet<long> path,
                               List<StatementSyntax> output, ref int budget, ref bool usedConditional, int depth)
     {
+        _ct.ThrowIfCancellationRequested();
         if (depth > 64) return Verdict.SkipStateMachineComplex;
         if (!path.Add(state)) return Verdict.SkipStateMachineCycle;
         Verdict result = Verdict.None;
@@ -1080,6 +1264,10 @@ internal sealed partial class CfgRewriter
                     out var condition, out long whenTrue, out long whenFalse))
             {
                 if (condition.ContainsDirectives) return Verdict.SkipStateMachineComplex;
+                // The state local is removed after unrolling. A condition that reads it would
+                // therefore bind to a field or become undefined; the transition is only safe
+                // when the condition depends on the other locals.
+                if (ContainsStateReference(condition, stateName)) return Verdict.SkipStateMachineUse;
                 info.Conditional = true;
                 info.Condition = condition;
                 info.Next = whenTrue;

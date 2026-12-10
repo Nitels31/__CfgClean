@@ -4,7 +4,7 @@
 using System;
 using System.Collections.Generic;
 
-namespace KspLike
+namespace SampleLike
 {
     internal sealed class DeobfuscationSample
     {
