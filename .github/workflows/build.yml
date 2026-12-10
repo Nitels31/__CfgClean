@@ -1,0 +1,39 @@
+name: Build and test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    name: Build, test and sample smoke check (Windows)
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Restore
+        run: dotnet restore CfgClean.sln
+
+      - name: Build (Release, warnings as errors)
+        run: dotnet build CfgClean.sln -c Release --no-restore
+
+      - name: Unit and integration tests
+        run: dotnet test CfgClean.sln -c Release --no-build
+
+      - name: Sample smoke check (transform must be idempotent)
+        shell: pwsh
+        run: |
+          .\build\CfgClean.exe transform tests\samples --out build\ci_out --copy-unchanged
+          if ($LASTEXITCODE -ne 0) { throw "transform failed with $LASTEXITCODE" }
+          .\build\CfgClean.exe validate build\ci_out
+          if ($LASTEXITCODE -ne 0) { throw "validate failed with $LASTEXITCODE" }
+          .\build\CfgClean.exe transform build\ci_out --out build\ci_out2 2>&1 | Tee-Object -Variable second
+          if ($LASTEXITCODE -ne 0) { throw "second transform failed with $LASTEXITCODE" }
+          if ($second -notmatch 'changed=0 written=0') { throw "second run was not a no-op (idempotency regression)" }

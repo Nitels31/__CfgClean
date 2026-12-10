@@ -1,0 +1,12 @@
+# Normalize line endings in the repository (LF) regardless of the author's
+# core.autocrlf setting; keep working copies checked out with LF so builds
+# and diffs are identical on every machine.
+* text=auto eol=lf
+
+# Binary assets must never be line-ending normalized.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.dll binary
+*.exe binary
